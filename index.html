@@ -277,50 +277,45 @@ td.nw{white-space:nowrap}
 <div class="toast" id="toast" hidden role="status"></div>
 <div class="modal" id="modal" hidden role="dialog" aria-modal="true"><div><p id="modal-msg"></p><div class="acoes"><button class="btn pri" id="modal-ok">Confirmar</button><button class="btn" id="modal-nao">Voltar</button></div></div></div>
 <script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
-<!-- ===== CONFIGURAÇÃO: cole aqui as chaves do Firebase (opcional) ===== -->
+<!-- ===== CONFIGURAÇÃO: URL e chave do Supabase (veja o README) ===== -->
 <script>
-/* Configuração do MetalERP.
- *
- * Sem Firebase (padrão): o sistema roda em MODO LOCAL — os dados ficam só no
- * navegador de quem usa. Bom para testar e apresentar.
- *
- * Com Firebase: cole abaixo a configuração do seu app web (Console do Firebase >
- * Configurações do projeto > Seus apps > SDK do Firebase > Configuração).
- * Esses valores NÃO são segredo: a segurança vem do login e das regras em
- * as regras do Firestore (veja o README). Veja o passo a passo no README.md.
+/* ===== CONFIGURAÇÃO DO METALERP =====
+ * Supabase > Project Settings > API (ou "Data API"):
+ *   url     = Project URL      (ex.: https://abcdefghijk.supabase.co)
+ *   anonKey = chave "anon" / "publishable" (pública: foi feita para ficar no site)
+ * NUNCA coloque aqui a chave "service_role" / "secret".
+ * Deixe os dois vazios para usar o modo local (dados só no navegador).
  */
 window.METALERP = {
-  firebase: {
-    apiKey: "",
-    authDomain: "",
-    projectId: "",
-    storageBucket: "",
-    messagingSenderId: "",
-    appId: "",
+  supabase: {
+    url: "",
+    anonKey: "",
   },
-  /* E-mails dos donos do sistema: sempre entram como Administrador.
-     Use os mesmos e-mails na função dono() do arquivo as regras do Firestore (veja o README). */
+  /* E-mails dos donos (sempre Administrador). Use os mesmos da função metalerp_dono() do supabase.sql. */
   donos: ["seu-email@exemplo.com"],
 };
 </script>
-<!-- ===== plataforma: banco, login e downloads ===== -->
+<!-- ===== plataforma: Supabase (login, banco em tempo real) e downloads ===== -->
 <script>
-/* MetalERP — camada de plataforma.
+/* MetalERP — camada de plataforma (Supabase).
  *
  * O app pede três serviços por meio de `claude.use(nome)`:
  *   "db"        banco compartilhado (coleções, onSnapshot, set, delete)
  *   "user"      quem está usando (id, nome, e-mail, dono)
  *   "downloads" salvar arquivos gerados (CSV, PDF)
  *
- * Aqui eles são implementados com o Firebase (Auth + Firestore) quando o
- * config.js tem as chaves do projeto. Sem Firebase, "db" e "user" ficam
- * indisponíveis e o app entra em modo local (dados no navegador).
+ * Com o Supabase configurado, o login é o Supabase Auth (e-mail e senha) e os
+ * dados ficam na tabela public.documentos, com atualização em tempo real
+ * (Realtime) e regras de acesso por linha (RLS, no arquivo supabase.sql).
+ * Sem configuração, "db" e "user" ficam indisponíveis e o app entra em modo
+ * local (dados só no navegador).
  */
 "use strict";
 (() => {
   const CFG = window.METALERP || {};
-  const usaFirebase = !!(CFG.firebase && CFG.firebase.apiKey && CFG.firebase.projectId);
-  window.METALERP_PLATAFORMA = { firebase: usaFirebase };
+  const SB = CFG.supabase || {};
+  const usaSupabase = !!(SB.url && SB.anonKey);
+  window.METALERP_PLATAFORMA = { externo: usaSupabase, banco: usaSupabase ? "supabase" : "local" };
 
   /* ---------- downloads: arquivo gerado no navegador ---------- */
   const TIPOS = { csv: "text/csv;charset=utf-8", pdf: "application/pdf", json: "application/json", txt: "text/plain;charset=utf-8", xml: "application/xml" };
@@ -336,139 +331,225 @@ window.METALERP = {
     },
   };
 
-  if (!usaFirebase) {
+  if (!usaSupabase) {
     window.claude = { use: async nome => (nome === "downloads" ? downloads : null) };
     return;
   }
 
-  /* ---------- Firebase ---------- */
-  const SDK = "https://www.gstatic.com/firebasejs/10.12.2/";
+  /* ---------- utilidades ---------- */
+  const LIB = "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.min.js";
+  const TABELA = "documentos";
   const carregar = src => new Promise((ok, erro) => { const s = document.createElement("script"); s.src = src; s.onload = ok; s.onerror = () => erro(new Error("Falha ao carregar " + src)); document.head.appendChild(s); });
-  const codigo = e => String((e && e.code) || "").replace(/^auth\//, "").replace(/-/g, "_");
-  const limpar = o => JSON.parse(JSON.stringify(o)); // o Firestore não aceita undefined
+  const limpar = o => JSON.parse(JSON.stringify(o)); // sem undefined, só JSON
   const DONOS = (CFG.donos || []).map(x => String(x).trim().toLowerCase()).filter(Boolean);
   const CORES = ["#1f6feb", "#11804f", "#a15c00", "#7c5cff", "#c8282e", "#0e7490", "#be185d"];
   const corDe = id => CORES[[...String(id)].reduce((s, c) => s + c.charCodeAt(0), 0) % CORES.length];
   const iniciais = n => String(n || "?").trim().split(/\s+/).filter(Boolean).slice(0, 2).map(p => p[0].toUpperCase()).join("") || "?";
   const avatar = (nome, cor) => "data:image/svg+xml," + encodeURIComponent(
     `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="${cor}"/><text x="32" y="41" font-family="Arial,sans-serif" font-size="25" font-weight="700" fill="#fff" text-anchor="middle">${iniciais(nome).replace(/[<&>"]/g, "")}</text></svg>`);
+  const senhaFraca = s => s.length < 8 || !/\d/.test(s) || !/[A-Za-zÀ-ÿ]/.test(s);
+  const limparUrl = () => { if (/access_token|type=recovery|error_description/.test(location.hash)) history.replaceState(null, "", location.pathname + location.search); };
 
-  /* tela de entrada (antes do app) */
-  const MSG = {
-    invalid_credential: "E-mail ou senha incorretos.", wrong_password: "E-mail ou senha incorretos.", user_not_found: "E-mail ou senha incorretos.",
-    invalid_email: "E-mail inválido.", email_already_in_use: "Já existe uma conta com este e-mail. Use “Entrar”.",
-    weak_password: "Senha fraca: use pelo menos 8 caracteres, com letras e números.", too_many_requests: "Muitas tentativas. Aguarde alguns minutos.",
-    network_request_failed: "Sem conexão com a internet.", operation_not_allowed: "O login por e-mail e senha não está ativado no Firebase (Authentication > Sign-in method).",
-    unauthorized_domain: "Este domínio não está autorizado no Firebase (Authentication > Settings > Authorized domains).",
+  /* erros do Supabase → códigos que o app entende */
+  const codigoDb = e => {
+    const c = String((e && (e.code || e.status)) || ""), m = String((e && e.message) || "");
+    if (c === "42501" || /row-level security|permission denied/i.test(m)) return "permission_denied";
+    if (c === "429" || /rate limit|too many/i.test(m)) return "resource_exhausted";
+    if (/fetch|network|Failed to/i.test(m) || c === "" || c === "0") return "unavailable";
+    return "invalid_argument";
   };
+  const MSG_AUTH = [
+    [/invalid login credentials/i, "E-mail ou senha incorretos."],
+    [/email not confirmed/i, "Confirme o seu e-mail pelo link que enviamos antes de entrar."],
+    [/user already registered|already been registered/i, "Já existe uma conta com este e-mail. Use “Entrar”."],
+    [/password should be|weak password/i, "Senha fraca: use pelo menos 8 caracteres, com letras e números."],
+    [/rate limit|too many|security purposes/i, "Muitas tentativas. Aguarde alguns minutos."],
+    [/signups not allowed|signup is disabled/i, "O cadastro de novas contas está desativado no Supabase."],
+    [/invalid email|unable to validate email/i, "E-mail inválido."],
+    [/fetch|network/i, "Sem conexão com o servidor."],
+  ];
+  const msgAuth = e => { const m = String((e && e.message) || e || ""); return (MSG_AUTH.find(([r]) => r.test(m)) || [0, "Não foi possível concluir: " + m])[1]; };
+
+  /* ---------- telas de entrada (antes do app) ---------- */
   let tela = null;
-  function telaEntrada(auth, modo = "entrar", aviso = "") {
+  const MARCA = `<svg viewBox="0 0 40 40" class="lg-marca" aria-hidden="true"><rect width="40" height="40" rx="10" fill="#1f6feb"/><path d="M10 29V12l10 8.5L30 12v17" fill="none" stroke="#fff" stroke-width="3.4" stroke-linejoin="round" stroke-linecap="round"/><circle cx="31" cy="31" r="4.5" fill="#ff9f1c"/></svg>`;
+  function abrirTela(html) {
     if (!tela) { tela = document.createElement("div"); tela.className = "fb-tela"; document.body.appendChild(tela); }
+    tela.innerHTML = `<div class="lg"><section class="card lg-card">${MARCA}${html}</section></div>`;
+    tela.querySelectorAll("[data-ver-s]").forEach(b => b.addEventListener("click", () => { const i = tela.querySelector("#" + b.dataset.verS), m = i.type === "password"; i.type = m ? "text" : "password"; b.textContent = m ? "Ocultar" : "Mostrar"; }));
+    return tela;
+  }
+  const fecharTela = () => { if (tela) { tela.remove(); tela = null; } };
+  const mostrar = (el, t) => { el.textContent = t; el.hidden = !t; };
+  const campoSenha = (id, rot, ac) => `<div class="campo"><label for="${id}">${rot}</label><div class="senha"><input id="${id}" type="password" autocomplete="${ac}" required><button type="button" class="ver" data-ver-s="${id}">Mostrar</button></div></div>`;
+
+  function telaEntrada(cli, modo = "entrar", aviso = "") {
     const criar = modo === "criar", esqueci = modo === "esqueci";
-    tela.innerHTML = `<div class="lg"><section class="card lg-card">
-      <svg viewBox="0 0 40 40" class="lg-marca" aria-hidden="true"><rect width="40" height="40" rx="10" fill="#1f6feb"/><path d="M10 29V12l10 8.5L30 12v17" fill="none" stroke="#fff" stroke-width="3.4" stroke-linejoin="round" stroke-linecap="round"/><circle cx="31" cy="31" r="4.5" fill="#ff9f1c"/></svg>
-      <h1></h1><p class="mut fb-sub"></p><div class="flash erro fb-erro" hidden></div><div class="flash ok fb-ok" hidden></div>
+    const t = abrirTela(`<h1></h1><p class="mut fb-sub"></p><div class="flash erro fb-erro" hidden></div><div class="flash ok fb-ok" hidden></div>
       <form novalidate>
-        ${criar ? `<div class="campo"><label for="fb-nome">Nome completo</label><input id="fb-nome" autocomplete="name" required></div>` : ""}
-        <div class="campo"><label for="fb-email">E-mail</label><input id="fb-email" type="email" autocomplete="email" inputmode="email" required></div>
-        ${esqueci ? "" : `<div class="campo"><label for="fb-senha">Senha</label><div class="senha"><input id="fb-senha" type="password" autocomplete="${criar ? "new-password" : "current-password"}" required><button type="button" class="ver" data-fb-ver>Mostrar</button></div>${criar ? `<div class="ajuda">Mínimo de 8 caracteres, com letras e números</div>` : ""}</div>`}
-        ${criar ? `<div class="campo"><label for="fb-senha2">Repita a senha</label><input id="fb-senha2" type="password" autocomplete="new-password" required></div>` : ""}
+        ${criar ? `<div class="campo"><label for="sb-nome">Nome completo</label><input id="sb-nome" autocomplete="name" required></div>` : ""}
+        <div class="campo"><label for="sb-email">E-mail</label><input id="sb-email" type="email" autocomplete="email" inputmode="email" required></div>
+        ${esqueci ? "" : campoSenha("sb-senha", "Senha", criar ? "new-password" : "current-password")}
+        ${criar ? `<div class="ajuda" style="margin:-6px 0 12px">Mínimo de 8 caracteres, com letras e números</div>${campoSenha("sb-senha2", "Repita a senha", "new-password")}` : ""}
         <button class="btn pri enorme"></button></form>
-      <div class="lg-links">${criar || esqueci ? `<a href="#" data-fb="entrar">Já tenho conta: entrar</a>` : `<a href="#" data-fb="criar">Criar minha conta</a><a href="#" data-fb="esqueci">Esqueci a senha</a>`}</div></section></div>`;
-    tela.querySelector("h1").textContent = criar ? "Criar conta" : esqueci ? "Redefinir senha" : "Entrar no MetalERP";
-    tela.querySelector(".fb-sub").textContent = criar ? "Depois de criar a conta, um administrador libera o seu acesso." : esqueci ? "Enviaremos um link para o seu e-mail." : "Use o seu e-mail e senha.";
-    tela.querySelector("form button.btn").textContent = criar ? "Criar conta" : esqueci ? "Enviar link" : "Entrar";
-    const erro = tela.querySelector(".fb-erro"), ok = tela.querySelector(".fb-ok");
-    const mostrar = (el, t) => { el.textContent = t; el.hidden = !t; };
+      <div class="lg-links">${criar || esqueci ? `<a href="#" data-sb="entrar">Já tenho conta: entrar</a>` : `<a href="#" data-sb="criar">Criar minha conta</a><a href="#" data-sb="esqueci">Esqueci a senha</a>`}</div>`);
+    t.querySelector("h1").textContent = criar ? "Criar conta" : esqueci ? "Redefinir senha" : "Entrar no MetalERP";
+    t.querySelector(".fb-sub").textContent = criar ? "Depois de confirmar o e-mail, um administrador libera o seu acesso." : esqueci ? "Enviaremos um link para o seu e-mail." : "Use o seu e-mail e senha.";
+    t.querySelector("form .btn").textContent = criar ? "Criar conta" : esqueci ? "Enviar link" : "Entrar";
+    const erro = t.querySelector(".fb-erro"), ok = t.querySelector(".fb-ok");
     if (aviso) mostrar(ok, aviso);
-    tela.querySelectorAll("[data-fb]").forEach(a => a.addEventListener("click", e => { e.preventDefault(); telaEntrada(auth, a.dataset.fb); }));
-    tela.querySelector("[data-fb-ver]")?.addEventListener("click", e => { const i = tela.querySelector("#fb-senha"), m = i.type === "password"; i.type = m ? "text" : "password"; e.target.textContent = m ? "Ocultar" : "Mostrar"; });
-    tela.querySelector("form").addEventListener("submit", async e => {
+    t.querySelectorAll("[data-sb]").forEach(a => a.addEventListener("click", e => { e.preventDefault(); telaEntrada(cli, a.dataset.sb); }));
+    t.querySelector("form").addEventListener("submit", async e => {
       e.preventDefault(); mostrar(erro, ""); mostrar(ok, "");
-      const v = id => (tela.querySelector(id)?.value || "").trim(), bt = tela.querySelector("form button.btn");
-      const email = v("#fb-email"), senha = tela.querySelector("#fb-senha")?.value || "";
+      const v = id => (t.querySelector(id)?.value || "").trim(), bt = t.querySelector("form .btn");
+      const email = v("#sb-email").toLowerCase(), senha = t.querySelector("#sb-senha")?.value || "";
       if (!email) return mostrar(erro, "Informe o e-mail.");
       if (criar) {
-        if (v("#fb-nome").length < 3) return mostrar(erro, "Informe o nome completo.");
-        if (senha.length < 8 || !/\d/.test(senha) || !/[A-Za-zÀ-ÿ]/.test(senha)) return mostrar(erro, MSG.weak_password);
-        if (senha !== tela.querySelector("#fb-senha2").value) return mostrar(erro, "As senhas não conferem.");
+        if (v("#sb-nome").length < 3) return mostrar(erro, "Informe o nome completo.");
+        if (senhaFraca(senha)) return mostrar(erro, "Senha fraca: use pelo menos 8 caracteres, com letras e números.");
+        if (senha !== t.querySelector("#sb-senha2").value) return mostrar(erro, "As senhas não conferem.");
       } else if (!esqueci && !senha) return mostrar(erro, "Informe a senha.");
       bt.disabled = true;
       try {
-        if (esqueci) { await auth.sendPasswordResetEmail(email); telaEntrada(auth, "entrar", "Se o e-mail estiver cadastrado, você vai receber o link para criar uma nova senha."); }
-        else if (criar) { const r = await auth.createUserWithEmailAndPassword(email, senha); await r.user.updateProfile({ displayName: v("#fb-nome") }); try { await r.user.sendEmailVerification(); } catch { } location.reload(); }
-        else await auth.signInWithEmailAndPassword(email, senha);
-      } catch (x) { mostrar(erro, MSG[codigo(x)] || "Não foi possível concluir: " + (x && x.message || x)); bt.disabled = false; }
+        const volta = location.origin + location.pathname;
+        if (esqueci) {
+          const { error } = await cli.auth.resetPasswordForEmail(email, { redirectTo: volta }); if (error) throw error;
+          return telaEntrada(cli, "entrar", "Se o e-mail estiver cadastrado, você vai receber o link para criar uma nova senha.");
+        }
+        if (criar) {
+          const { data, error } = await cli.auth.signUp({ email, password: senha, options: { data: { nome: v("#sb-nome") }, emailRedirectTo: volta } });
+          if (error) throw error;
+          if (!data.session) return telaEntrada(cli, "entrar", `Conta criada. Enviamos um link de confirmação para ${email}: abra o link e depois entre aqui.`);
+          return; // confirmação de e-mail desligada: a sessão já começa
+        }
+        const { error } = await cli.auth.signInWithPassword({ email, password: senha }); if (error) throw error;
+      } catch (x) { mostrar(erro, msgAuth(x)); bt.disabled = false; }
     });
-    tela.querySelector("#fb-nome, #fb-email")?.focus();
+    t.querySelector("#sb-nome, #sb-email")?.focus();
+  }
+  function telaNovaSenha(cli, pronto) {
+    const t = abrirTela(`<h1>Criar nova senha</h1><p class="mut">Escolha a senha que você vai usar daqui em diante.</p><div class="flash erro fb-erro" hidden></div>
+      <form novalidate>${campoSenha("sb-n1", "Nova senha", "new-password")}${campoSenha("sb-n2", "Repita a nova senha", "new-password")}<button class="btn pri enorme">Salvar senha</button></form>`);
+    const erro = t.querySelector(".fb-erro");
+    t.querySelector("form").addEventListener("submit", async e => {
+      e.preventDefault();
+      const a = t.querySelector("#sb-n1").value, b = t.querySelector("#sb-n2").value;
+      if (senhaFraca(a)) return mostrar(erro, "Senha fraca: use pelo menos 8 caracteres, com letras e números.");
+      if (a !== b) return mostrar(erro, "As senhas não conferem.");
+      const { error } = await cli.auth.updateUser({ password: a });
+      if (error) return mostrar(erro, msgAuth(error));
+      pronto();
+    });
   }
 
-  function telaConfirmar(auth, u, pronto) {
-    if (!tela) { tela = document.createElement("div"); tela.className = "fb-tela"; document.body.appendChild(tela); }
-    tela.innerHTML = `<div class="lg"><section class="card lg-card"><h1>Confirme o seu e-mail</h1><p class="mut"></p><div class="flash ok" hidden></div>
-      <button class="btn pri enorme" data-ok>Já confirmei</button><div class="lg-links"><a href="#" data-reenviar>Reenviar o link</a><a href="#" data-sair>Sair</a></div></section></div>`;
-    tela.querySelector("p").textContent = `Você está na lista de donos do sistema. Por segurança, abra o link que enviamos para ${u.email} e depois toque em “Já confirmei”.`;
-    const ok = tela.querySelector(".flash.ok");
-    tela.querySelector("[data-ok]").addEventListener("click", pronto);
-    tela.querySelector("[data-reenviar]").addEventListener("click", e => { e.preventDefault(); u.sendEmailVerification().then(() => { ok.textContent = "Link reenviado."; ok.hidden = false; }).catch(() => { ok.textContent = "Aguarde um pouco antes de pedir outro link."; ok.hidden = false; }); });
-    tela.querySelector("[data-sair]").addEventListener("click", e => { e.preventDefault(); auth.signOut().then(() => location.reload()); });
-  }
-
-  /* banco: mesma interface que o app usa; sem permissão de leitura, devolve vazio e tenta de novo */
-  function envolverDb(fs) {
-    const erroGravar = e => { const c = codigo(e); throw { code: c === "permission_denied" ? "permission_denied" : c, message: e && e.message }; };
+  /* ---------- banco: coleções com a mesma interface que o app usa ---------- */
+  function criarBanco(cli, uid) {
+    const cache = {}, ouvintes = {}, otimistas = {}; // cache[col][id] = dados
+    const docs = col => Object.entries(cache[col] || {}).map(([id, d]) => ({ id, exists: true, data: () => d }));
+    const emitir = col => (ouvintes[col] || []).forEach(o => o.prox({ docs: docs(col), metadata: { fromCache: false } }));
+    const erroOuvintes = e => Object.values(ouvintes).flat().forEach(o => o.err && o.err({ code: codigoDb(e), message: e && e.message }));
+    let carga = null;
+    async function carregarTudo() {
+      const novo = {};
+      for (let i = 0; ; i += 1000) {
+        const { data, error } = await cli.from(TABELA).select("colecao,id,dados").order("colecao").order("id").range(i, i + 999);
+        if (error) throw error;
+        data.forEach(r => ((novo[r.colecao] = novo[r.colecao] || {})[r.id] = r.dados));
+        if (data.length < 1000) break;
+      }
+      Object.keys(cache).forEach(c => { if (!novo[c]) cache[c] = {}; });
+      Object.entries(novo).forEach(([c, v]) => (cache[c] = v));
+      Object.entries(otimistas).forEach(([k, d]) => { const [c, id] = k.split("/"); cache[c] = cache[c] || {}; if (d === null) delete cache[c][id]; else cache[c][id] = d; });
+      Object.keys(ouvintes).forEach(emitir);
+    }
+    const recarregar = () => (carga = carregarTudo().catch(e => { erroOuvintes(e); throw e; }));
+    let conectouAntes = false, tRec = null;
+    const pedirRecarga = () => { clearTimeout(tRec); tRec = setTimeout(() => recarregar().catch(() => { }), 300); };
+    cli.channel("metalerp-documentos")
+      .on("postgres_changes", { event: "*", schema: "public", table: TABELA }, p => {
+        const r = p.eventType === "DELETE" ? p.old : p.new; if (!r || !r.colecao) return;
+        const c = r.colecao; cache[c] = cache[c] || {};
+        if (p.eventType === "DELETE") delete cache[c][r.id]; else cache[c][r.id] = r.dados;
+        // liberação ou mudança de política do próprio usuário: a visão dos dados muda, então recarrega tudo
+        if (c === "acessos" && (r.id === uid || r.id === "politica")) pedirRecarga();
+        emitir(c);
+      })
+      .subscribe(st => {
+        if (st === "SUBSCRIBED") { if (conectouAntes) pedirRecarga(); conectouAntes = true; }
+        else if (st === "CHANNEL_ERROR" || st === "TIMED_OUT") erroOuvintes({ message: "fetch: tempo real desconectado" });
+      });
+    // a cada 5 minutos confere tudo de novo (cobre quedas silenciosas da conexão)
+    setInterval(() => { if (document.visibilityState === "visible") recarregar().catch(() => { }); }, 300000);
     return {
       collection: col => ({
         onSnapshot(prox, err) {
-          let off = null, parado = false;
-          const assinar = () => {
-            off = fs.collection(col).onSnapshot(s => prox(s), e => {
-              if (codigo(e) === "permission_denied") { prox({ docs: [], metadata: { fromCache: false } }); if (!parado) setTimeout(() => !parado && assinar(), 15000); }
-              else if (err) err({ code: codigo(e), message: e.message });
-            });
-          };
-          assinar();
-          return () => { parado = true; if (off) off(); };
+          const o = { prox, err }; (ouvintes[col] = ouvintes[col] || []).push(o);
+          (carga || recarregar()).then(() => prox({ docs: docs(col), metadata: { fromCache: false } }), () => { });
+          return () => { ouvintes[col] = (ouvintes[col] || []).filter(x => x !== o); };
         },
       }),
-      doc: key => ({ set: o => fs.doc(key).set(limpar(o)).catch(erroGravar), delete: () => fs.doc(key).delete().catch(erroGravar) }),
+      doc: key => {
+        const i = key.indexOf("/"), col = key.slice(0, i), id = key.slice(i + 1);
+        const aplicar = d => { cache[col] = cache[col] || {}; if (d === null) delete cache[col][id]; else cache[col][id] = d; };
+        const gravar = async (fazer, d) => {
+          const antes = cache[col] && id in cache[col] ? cache[col][id] : undefined;
+          otimistas[key] = d; aplicar(d);
+          try { const { error } = await fazer(); if (error) throw error; }
+          catch (e) { delete otimistas[key]; aplicar(antes === undefined ? null : antes); emitir(col); throw { code: codigoDb(e), message: e && e.message }; }
+          delete otimistas[key];
+        };
+        return {
+          set: o => { const d = limpar(o); return gravar(() => cli.from(TABELA).upsert({ colecao: col, id, dados: d, atualizado_em: new Date().toISOString() }), d); },
+          delete: () => gravar(() => cli.from(TABELA).delete().eq("colecao", col).eq("id", id), null),
+        };
+      },
+      _cache: cache,
     };
   }
 
+  /* ---------- início: biblioteca, sessão, usuário ---------- */
   const iniciar = (async () => {
-    for (const f of ["firebase-app-compat.js", "firebase-auth-compat.js", "firebase-firestore-compat.js"]) await carregar(SDK + f);
-    const fb = window.firebase; fb.initializeApp(CFG.firebase);
-    const auth = fb.auth(), fs = fb.firestore();
-    let u = await new Promise(res => auth.onAuthStateChanged(x => { if (x) res(x); else telaEntrada(auth); }));
-    // dono precisa confirmar o e-mail (as regras do Firestore exigem isso)
-    while (DONOS.includes(String(u.email || "").toLowerCase()) && !u.emailVerified) {
-      await new Promise(res => telaConfirmar(auth, u, res));
-      await u.reload(); u = auth.currentUser;
-    }
-    if (tela) { tela.remove(); tela = null; }
-    const pessoas = {};
-    fs.collection("solicitacoes").onSnapshot(s => s.docs.forEach(d => (pessoas[d.id] = d.data())), () => { });
-    const dono = DONOS.includes(String(u.email || "").toLowerCase()) && !!u.emailVerified;
-    const nome = u.displayName || String(u.email || "").split("@")[0];
-    const perfil = id => { const p = id === u.uid ? { nome, email: u.email } : pessoas[id] || {}; return { id, name: p.nome || "", email: p.email || null, avatarUrl: avatar(p.nome, corDe(id)), color: corDe(id), isMe: id === u.uid, guest: false, roles: null }; };
+    await carregar(LIB);
+    const cli = window.supabase.createClient(SB.url, SB.anonKey, { auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true } });
+    let recuperando = /type=recovery/.test(location.hash);
+    const sessao = await new Promise(res => {
+      let resolvido = false;
+      const { data } = cli.auth.onAuthStateChange((ev, s) => {
+        if (ev === "PASSWORD_RECOVERY") recuperando = true;
+        if (ev === "SIGNED_OUT") { if (resolvido) location.reload(); else telaEntrada(cli); return; }
+        if (s && !resolvido) {
+          if (recuperando) { telaNovaSenha(cli, () => { recuperando = false; resolvido = true; limparUrl(); res(s); }); return; }
+          resolvido = true; limparUrl(); res(s);
+        }
+      });
+      cli.auth.getSession().then(({ data: d }) => { if (!d.session && !resolvido && !recuperando) telaEntrada(cli); });
+      void data;
+    });
+    fecharTela();
+    const u = sessao.user, email = String(u.email || "").toLowerCase();
+    const nome = (u.user_metadata && u.user_metadata.nome) || email.split("@")[0];
+    const dono = DONOS.includes(email);
+    const db = criarBanco(cli, u.id);
+    const pessoas = () => db._cache.solicitacoes || {};
+    const perfil = id => { const p = id === u.id ? { nome, email } : pessoas()[id] || {}; return { id, name: p.nome || "", email: p.email || null, avatarUrl: avatar(p.nome, corDe(id)), color: corDe(id), isMe: id === u.id, guest: false, roles: null }; };
     const user = {
       isOwner: async () => dono, canEdit: async () => true, can: async () => true,
-      id: async () => u.uid, name: async () => nome, email: async () => u.email,
-      me: async () => ({ id: u.uid, name: nome, email: u.email, avatarUrl: avatar(nome, corDe(u.uid)), color: corDe(u.uid), isOwner: dono, canEdit: true }),
+      id: async () => u.id, name: async () => nome, email: async () => email,
+      me: async () => ({ id: u.id, name: nome, email, avatarUrl: avatar(nome, corDe(u.id)), color: corDe(u.id), isOwner: dono, canEdit: true }),
       profiles: async ids => Object.fromEntries([].concat(ids).map(i => [i, perfil(i)])),
-      search: async q => { q = String(q || "").toLowerCase(); return Object.keys(pessoas).filter(i => `${pessoas[i].nome || ""} ${pessoas[i].email || ""}`.toLowerCase().includes(q)).slice(0, 8).map(perfil).filter(p => p.name); },
+      search: async q => { q = String(q || "").toLowerCase(); const ps = pessoas(); return Object.keys(ps).filter(i => `${ps[i].nome || ""} ${ps[i].email || ""}`.toLowerCase().includes(q)).slice(0, 8).map(perfil).filter(p => p.name); },
     };
     Object.assign(window.METALERP_PLATAFORMA, {
-      sair: () => auth.signOut().then(() => location.reload()),
-      redefinirSenha: () => auth.sendPasswordResetEmail(u.email),
-      email: u.email,
+      sair: () => cli.auth.signOut().then(() => location.reload()),
+      redefinirSenha: () => cli.auth.resetPasswordForEmail(email, { redirectTo: location.origin + location.pathname }).then(({ error }) => { if (error) throw error; }),
+      email,
     });
-    return { db: envolverDb(fs), user };
+    return { db, user };
   })();
   iniciar.catch(e => {
     console.error(e);
     const d = document.createElement("div"); d.className = "flash erro"; d.style.cssText = "position:fixed;left:16px;right:16px;top:16px;z-index:60";
-    d.textContent = "Não foi possível iniciar o Firebase: confira o config.js e a conexão. Detalhe: " + (e && e.message || e);
+    d.textContent = "Não foi possível conectar ao Supabase: confira a URL e a chave no bloco CONFIGURAÇÃO e a sua conexão. Detalhe: " + ((e && e.message) || e);
     document.body.appendChild(d);
   });
   window.claude = {
@@ -1591,8 +1672,8 @@ const ME = (() => {
 "use strict";
 {
   const S = ME.S;
-  /* EXT: login e banco pelo Firebase (versão publicada fora do claude.ai) */
-  const EXT = !!(window.METALERP_PLATAFORMA && window.METALERP_PLATAFORMA.firebase), PLAT = window.METALERP_PLATAFORMA || {};
+  /* EXT: login e banco pelo Supabase (versão publicada fora do claude.ai) */
+  const EXT = !!(window.METALERP_PLATAFORMA && (window.METALERP_PLATAFORMA.externo || window.METALERP_PLATAFORMA.firebase)), PLAT = window.METALERP_PLATAFORMA || {};
   /* ---------- HTML seguro: tudo que vem dos dados é escapado ---------- */
   class Raw { constructor(s) { this.s = s; } }
   const raw = s => new Raw(s);
@@ -2809,11 +2890,11 @@ const ME = (() => {
           ${adm ? h`<div class="campo"><label for="busca-usr">Buscar na sua organização</label><input id="busca-usr" placeholder="Nome ou e-mail" autocomplete="off"></div><div id="usr-hits">${USR_HITS.map(p => h`<a class="si" href="#usuario-${p.id}"><b>${p.name}</b><span>${S.acessos[p.id] ? "já cadastrado" : "definir perfil"}</span></a>`)}</div>` : h`<p class="ajuda">Disponível para administradores.</p>`}</section>
         <form class="card" data-f="politica" novalidate><h2>Regras de acesso</h2><p class="p mut">Como as pessoas entram e o que acontece no primeiro acesso.</p>
           ${campo("politica", "novo_usuario", "Ao entrar pela primeira vez", { padrao: pol, opcoes: [["PENDENTE", "Fica aguardando liberação (recomendado)"], ...opsPerfis().filter(([k]) => k !== "admin").map(([k, t]) => [k, "Recebe o perfil " + t])] })}
-          ${EXT ? h`<input type="hidden" name="sessao_horas" value="${String(ME.politica().sessao_horas)}"><p class="ajuda">Com o Firebase, todos entram com e-mail e senha. Quem cria a conta pela tela de entrada segue a regra acima.</p>` : h`<label class="chk"><input type="checkbox" name="exigir_login" value="1"${raw(ME.politica().exigir_login ? " checked" : "")}${raw(adm ? "" : " disabled")}> Exigir usuário e senha para entrar no sistema</label>
+          ${EXT ? h`<input type="hidden" name="sessao_horas" value="${String(ME.politica().sessao_horas)}"><p class="ajuda">Com o Supabase, todos entram com e-mail e senha. Quem cria a conta pela tela de entrada segue a regra acima.</p>` : h`<label class="chk"><input type="checkbox" name="exigir_login" value="1"${raw(ME.politica().exigir_login ? " checked" : "")}${raw(adm ? "" : " disabled")}> Exigir usuário e senha para entrar no sistema</label>
           <label class="chk"><input type="checkbox" name="cadastro_livre" value="1"${raw(ME.politica().cadastro_livre ? " checked" : "")}${raw(adm ? "" : " disabled")}> Permitir que as pessoas criem o próprio cadastro</label>
           ${campo("politica", "sessao_horas", "Sessão expira em", { padrao: String(ME.politica().sessao_horas), opcoes: [["1", "1 hora"], ["4", "4 horas"], ["8", "8 horas (um turno)"], ["12", "12 horas"], ["24", "24 horas"], ["168", "7 dias"]] })}`}
           ${adm ? h`<div class="rodape-form"><button class="btn pri">Salvar política</button></div>` : ""}</form></div>
-      <p class="ajuda">${EXT ? "As permissões valem nas telas e também nas regras do banco (firestore.rules): só administradores alteram acessos e perfis, e só usuários liberados leem e gravam os dados da empresa." : "As permissões controlam o que cada pessoa vê e faz nas telas. O nível no Compartilhar (Leitor, Contribuidor, Editor) é a trava do próprio banco de dados: Leitor nunca grava, e só Editor ou o dono alteram acessos e perfis."}</p>` };
+      <p class="ajuda">${EXT ? "As permissões valem nas telas e também nas regras do banco (supabase.sql): só administradores alteram acessos e perfis, e só usuários liberados leem e gravam os dados da empresa." : "As permissões controlam o que cada pessoa vê e faz nas telas. O nível no Compartilhar (Leitor, Contribuidor, Editor) é a trava do próprio banco de dados: Leitor nunca grava, e só Editor ou o dono alteram acessos e perfis."}</p>` };
   }
   function vUsuario(uid) {
     if (!uid) return naoEncontrado();
@@ -3015,7 +3096,7 @@ const ME = (() => {
     $("#conteudo").classList.toggle("so-leitura", soLeitura);
     $("#conteudo").innerHTML = h`
       ${AVISO ? h`<div class="flash aviso" style="margin-top:16px">${AVISO}</div>` : ""}
-      ${MODO === "local" ? h`<div class="flash info" style="margin-top:16px">Modo local: os dados ficam só neste navegador. Para usar com a equipe, configure o Firebase (veja o README).</div>` : ""}
+      ${MODO === "local" ? h`<div class="flash info" style="margin-top:16px">Modo local: os dados ficam só neste navegador. Para usar com a equipe, configure o Supabase (veja o README).</div>` : ""}
       ${SOMENTE_LEITURA ? h`<div class="flash info" style="margin-top:16px">Seu acesso é somente leitura. Peça ao responsável pelo sistema o nível Contribuidor para registrar dados.</div>` : ""}
       ${MODO !== "carregando" && !vals("itens").length && r.menu !== "painel" ? h`<div class="flash info vazio-banco" style="margin-top:16px"><span>O banco de dados está vazio, por isso as telas aparecem sem informações.</span><button class="btn pri" data-acao="demo">Carregar dados de exemplo</button></div>` : ""}
       ${v.semCab ? "" : h`${mig}<header class="pcab"${raw(v.mig ? "" : ' style="padding-top:22px"')}><div><h1>${v.t}</h1><div class="sub">${v.sub}</div></div>${v.acao ? h`<div class="acoes">${v.acao}</div>` : ""}</header>`}
